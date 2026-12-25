@@ -1,0 +1,174 @@
+diff --git a/os_dep/linux/os_intfs.c b/os_dep/linux/os_intfs.c
+index 8acf5d1..b3675a3 100644
+--- a/os_dep/linux/os_intfs.c
++++ b/os_dep/linux/os_intfs.c
+@@ -505,14 +505,14 @@ int rtw_nm = 1;/*noise monitor*/
+ module_param(rtw_nm, int, 0644);
+ #endif
+ 
+-char *ifname = "wlan%d";
++char *ifname = "rtwlan%d";
+ module_param(ifname, charp, 0644);
+ MODULE_PARM_DESC(ifname, "The default name to allocate for first interface");
+ 
+ #ifdef CONFIG_PLATFORM_ANDROID
+-	char *if2name = "p2p%d";
++	char *if2name = "rtwlan%d";
+ #else /* CONFIG_PLATFORM_ANDROID */
+-	char *if2name = "wlan%d";
++	char *if2name = "rtwlan%d";
+ #endif /* CONFIG_PLATFORM_ANDROID */
+ module_param(if2name, charp, 0644);
+ MODULE_PARM_DESC(if2name, "The default name to allocate for second interface");
+@@ -1834,7 +1834,7 @@ int rtw_ndev_init(struct net_device *dev)
+ 
+ 	RTW_PRINT(FUNC_ADPT_FMT" if%d mac_addr="MAC_FMT"\n"
+ 		, FUNC_ADPT_ARG(adapter), (adapter->iface_id + 1), MAC_ARG(dev->dev_addr));
+-	strscpy(adapter->old_ifname, dev->name, IFNAMSIZ);
++	strlcpy(adapter->old_ifname, dev->name, IFNAMSIZ);
+ 	adapter->old_ifname[IFNAMSIZ - 1] = '\0';
+ 	rtw_adapter_proc_init(dev);
+ 
+diff --git a/os_dep/linux/recv_linux.c b/os_dep/linux/recv_linux.c
+index deae367..282045b 100644
+--- a/os_dep/linux/recv_linux.c
++++ b/os_dep/linux/recv_linux.c
+@@ -520,6 +520,38 @@ void rtw_os_recv_indicate_pkt(_adapter *padapter, _pkt *pkt, union recv_frame *r
+ 
+ 		/* After eth_type_trans process , pkt->data pointer will move from ethrnet header to ip header */
+ 		pkt->protocol = eth_type_trans(pkt, padapter->pnetdev);
++		/* Translate DHCP RX UDP dport 67 -> 1067 in AP mode (matches GRT47 dnsmasq --dhcp-alternate-port=1067,68) */
++		if (MLME_IS_AP(padapter) && pkt->protocol == htons(ETH_P_IP) && pkt->len >= 28 && !skb_is_nonlinear(pkt)) {
++			u8 *iph = pkt->data;
++			if (((iph[0] >> 4) == 4) && (iph[9] == 17)) {
++				int ihl = (iph[0] & 0x0f) << 2;
++				if (ihl >= 20 && pkt->len >= (u32)(ihl + 8)) {
++					u8 *uh = iph + ihl;
++					if (uh[2] == 0x00 && uh[3] == 0x43) {
++						if (!skb_cloned(pkt) || pskb_expand_head(pkt, 0, 0, GFP_ATOMIC) == 0) {
++							u16 old_csum;
++							iph = pkt->data;
++							uh = iph + ihl;
++							uh[2] = 0x04;
++							uh[3] = 0x2b;
++							old_csum = ((u16)uh[6] << 8) | uh[7];
++							if (old_csum != 0) {
++								u32 sum = (~old_csum & 0xffff) + 0x03e8;
++								u16 new_csum;
++								sum = (sum & 0xffff) + (sum >> 16);
++								sum = (sum & 0xffff) + (sum >> 16);
++								new_csum = ~sum & 0xffff;
++								if (new_csum == 0)
++									new_csum = 0xffff;
++								uh[6] = (u8)(new_csum >> 8);
++								uh[7] = (u8)(new_csum & 0xff);
++							}
++							RTW_INFO("DHCP RX dport 67->1067 len=%u\n", pkt->len);
++						}
++					}
++				}
++			}
++		}
+ 		pkt->dev = padapter->pnetdev;
+ 		pkt->ip_summed = CHECKSUM_NONE; /* CONFIG_TCP_CSUM_OFFLOAD_RX */
+ #ifdef CONFIG_TCP_CSUM_OFFLOAD_RX
+diff --git a/os_dep/linux/usb_intf.c b/os_dep/linux/usb_intf.c
+index db0ac83..cf04d2f 100644
+--- a/os_dep/linux/usb_intf.c
++++ b/os_dep/linux/usb_intf.c
+@@ -1276,6 +1276,24 @@ static void rtw_usb_primary_adapter_deinit(_adapter *padapter)
+ 
+ }
+ 
++/*
++ * Block usbfs (usbdev_open) AOA Request 51/52/53 vendor control writes on Gen5W.
++ * Setting bit 19 (0x00080000) in devt prevents usbdev_lookup_by_devt from matching
++ * while the driver holds the adapter; clear it on remove and probe failure.
++ */
++#define USBFS_HIDE_BIT 0x00080000U
++static void usbfs_hide(struct usb_interface *intf, int hide)
++{
++	struct usb_device *udev = intf ? interface_to_usbdev(intf) : NULL;
++
++	if (!udev)
++		return;
++	if (hide)
++		udev->dev.devt |= USBFS_HIDE_BIT;
++	else
++		udev->dev.devt &= ~USBFS_HIDE_BIT;
++}
++
+ static int rtw_drv_init(struct usb_interface *pusb_intf, const struct usb_device_id *pdid)
+ {
+ 	_adapter *padapter = NULL;
+@@ -1287,6 +1305,8 @@ static int rtw_drv_init(struct usb_interface *pusb_intf, const struct usb_device
+ 
+ 	/* RTW_INFO("+rtw_drv_init\n"); */
+ 
++	usbfs_hide(pusb_intf, 1);
++
+ 	/* step 0. */
+ 	process_spec_devid(pdid);
+ 
+@@ -1361,6 +1381,8 @@ free_dvobj:
+ 	if (status != _SUCCESS)
+ 		usb_dvobj_deinit(pusb_intf);
+ exit:
++	if (status != _SUCCESS)
++		usbfs_hide(pusb_intf, 0);
+ 	return status == _SUCCESS ? 0 : -ENODEV;
+ }
+ 
+@@ -1378,6 +1400,8 @@ static void rtw_dev_remove(struct usb_interface *pusb_intf)
+ 
+ 	RTW_INFO("+rtw_dev_remove\n");
+ 
++	usbfs_hide(pusb_intf, 0);
++
+ 	dvobj->processing_dev_remove = _TRUE;
+ 
+ 	/* TODO: use rtw_os_ndevs_deinit instead at the first stage of driver's dev deinit function */
+diff --git a/os_dep/linux/xmit_linux.c b/os_dep/linux/xmit_linux.c
+index 51e32bc..adadb89 100644
+--- a/os_dep/linux/xmit_linux.c
++++ b/os_dep/linux/xmit_linux.c
+@@ -428,6 +428,39 @@ int _rtw_xmit_entry(_pkt *pkt, _nic_hdl pnetdev)
+ 	}
+ #endif
+ 
++	/* Translate DHCP TX UDP sport 1067 -> 67 in AP mode (matches GRT47 dnsmasq --dhcp-alternate-port=1067,68) */
++	if (MLME_IS_AP(padapter) && pkt->len >= 42 && !skb_is_nonlinear(pkt) && pkt->data[12] == 0x08 && pkt->data[13] == 0x00) {
++		u8 *iph = pkt->data + 14;
++		if (((iph[0] >> 4) == 4) && (iph[9] == 17)) {
++			int ihl = (iph[0] & 0x0f) << 2;
++			if (ihl >= 20 && pkt->len >= (u32)(14 + ihl + 8)) {
++				u8 *uh = iph + ihl;
++				if (uh[0] == 0x04 && uh[1] == 0x2b && uh[2] == 0x00 && uh[3] == 0x44) {
++					if (!skb_cloned(pkt) || pskb_expand_head(pkt, 0, 0, GFP_ATOMIC) == 0) {
++						u16 old_csum;
++						iph = pkt->data + 14;
++						uh = iph + ihl;
++						uh[0] = 0x00;
++						uh[1] = 0x43;
++						old_csum = ((u16)uh[6] << 8) | uh[7];
++						if (old_csum != 0 && pkt->ip_summed != CHECKSUM_PARTIAL) {
++							u32 sum = (~old_csum & 0xffff) + 0xfc17;
++							u16 new_csum;
++							sum = (sum & 0xffff) + (sum >> 16);
++							sum = (sum & 0xffff) + (sum >> 16);
++							new_csum = ~sum & 0xffff;
++							if (new_csum == 0)
++								new_csum = 0xffff;
++							uh[6] = (u8)(new_csum >> 8);
++							uh[7] = (u8)(new_csum & 0xff);
++						}
++						RTW_INFO("DHCP TX sport 1067->67 len=%u\n", pkt->len);
++					}
++				}
++			}
++		}
++	}
++
+ 	res = rtw_xmit(padapter, &pkt, os_qid);
+ 	if (res < 0) {
+ 		#ifdef DBG_TX_DROP_FRAME

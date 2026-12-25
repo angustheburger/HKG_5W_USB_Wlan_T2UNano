@@ -76,3 +76,4 @@ log/
 *~
 *.patch
 
+!package_usbwifi_hotspot/kernel_build/8821au-t2u-driver-changes.patch

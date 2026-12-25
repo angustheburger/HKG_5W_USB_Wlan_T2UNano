@@ -16,6 +16,9 @@ SAVED_STA_FILE="$APP_DIR/config/saved_sta.conf"
 MOD_DIR="$APP_DIR/modules"
 TMP_DIR="/data/local/tmp/usbwifi_hotspot"
 WIFI_WORK_DIR="/data/misc/wifi/usbwifi_hotspot"
+EXT_AP_DIR="/data/nemesis/epp"
+EXT_AP_FILE="$EXT_AP_DIR/external-ap"
+EXT_AP_MARK="$TMP_DIR/external_ap_owned"
 mkdir -p "$TMP_DIR" "$WIFI_WORK_DIR" "$WIFI_WORK_DIR/ctrl" "$WIFI_WORK_DIR/wpa_ctrl" /data/dalvik-cache 2>/dev/null
 chmod 777 /data/local /data/local/tmp "$TMP_DIR" "$WIFI_WORK_DIR" "$WIFI_WORK_DIR/ctrl" "$WIFI_WORK_DIR/wpa_ctrl" 2>/dev/null
 # Directories only: hostapd.conf / wpa_supplicant.conf must stay owned by the daemon's own uid
@@ -88,6 +91,12 @@ exec >>"$TMP_DIR/daemon_stdout.log" 2>&1
 echo "$$" > "$TMP_DIR/daemon.pid" 2>/dev/null
 # Clear any stale one-shot trigger files left over across reboots
 rm -f "$TMP_DIR/force_restart" "$TMP_DIR/ota_reload_daemon" "$TMP_DIR/trigger_scan" "$TMP_DIR/disconnect_sta" "$TMP_DIR/sta_paused" "$TMP_DIR/trigger_modeswitch" "$TMP_DIR/modeswitch_done" "$TMP_DIR/wpa_ctrl_req" "$TMP_DIR/wpa_ctrl_done" "$TMP_DIR/daemon_error.txt" 2>/dev/null
+rm -f "$EXT_AP_FILE.tmp" 2>/dev/null
+if [ -f "$EXT_AP_MARK" ]; then
+    rm -f "$EXT_AP_FILE" "$EXT_AP_MARK" 2>/dev/null
+elif [ -f "$EXT_AP_FILE" ] && [ ! -e /sys/class/net/tether ]; then
+    rm -f "$EXT_AP_FILE" 2>/dev/null
+fi
 
 # Stock Android 4.4.2 mksh has no 'printf' builtin/binary; use 'print -r' on mksh.
 raw_print() {
@@ -107,9 +116,9 @@ raw_println() {
 }
 
 load_config() {
-    USB_VID="0bda"
-    USB_PID="b812"
-    MODULE_NAME="88x2bu.ko"
+    USB_VID="2357"
+    USB_PID="011e"
+    MODULE_NAME="8821au.ko"
     MODULE_ARGS="rtw_power_mgnt=0 rtw_ips_mode=0 rtw_enusbss=0 rtw_en_napi=0 rtw_en_gro=0 ifname=rtwlan%d if2name=rtwlan%d"
     WIFI_MODE="ap"
     AP_SSID="HKG_USB_Hotspot"
@@ -161,6 +170,76 @@ parse_kv_file() {
 }
 load_config
 
+is_our_usb_netdev() {
+    local _net="$1" _netlink _devlink _drvlink
+    [ -e "$_net" ] || return 1
+    if [ -d "$_net/wireless" ] || [ -L "$_net/phy80211" ]; then
+        _netlink="$(readlink "$_net" 2>/dev/null)"
+        _devlink="$(readlink "$_net/device" 2>/dev/null)"
+        _drvlink="$(readlink "$_net/device/driver" 2>/dev/null)"
+        case "$_netlink $_devlink $_drvlink" in
+            *8821au*|*88x2bu*|*8851bu*|*usb*|*dwc_otg*|*ehci*|*ohci*)
+                return 0
+                ;;
+        esac
+    fi
+    return 1
+}
+
+remove_external_ap() {
+    rm -f "$EXT_AP_FILE.tmp" 2>/dev/null
+    if [ -f "$EXT_AP_MARK" ]; then
+        rm -f "$EXT_AP_FILE" "$EXT_AP_MARK" 2>/dev/null
+    elif [ -f "$EXT_AP_FILE" ]; then
+        if [ ! -e /sys/class/net/tether ] || is_our_usb_netdev /sys/class/net/tether; then
+            rm -f "$EXT_AP_FILE" 2>/dev/null
+        fi
+    fi
+}
+
+write_external_ap() {
+    local _iface="$1" _ssid="$2" _pass="$3"
+    if [ "$_iface" != "tether" ] || ! is_our_usb_netdev /sys/class/net/tether; then
+        remove_external_ap
+        return 0
+    fi
+    if [ ! -d "$EXT_AP_DIR" ]; then
+        return 0
+    fi
+    ( umask 077
+      { raw_println "connection=tether"
+        raw_println "hotspot=$_ssid"
+        raw_println "password=$_pass"; } > "$EXT_AP_FILE.tmp" ) && mv "$EXT_AP_FILE.tmp" "$EXT_AP_FILE" && : > "$EXT_AP_MARK" 2>/dev/null
+    chmod 600 "$EXT_AP_FILE" 2>/dev/null
+    log_info "Wrote $EXT_AP_FILE (connection=tether, hotspot=$_ssid)"
+}
+
+rename_to_tether_if_safe() {
+    local _iface="$1"
+    [ "$_iface" = "tether" ] && { echo "tether"; return 0; }
+    if [ -e /sys/class/net/tether ]; then
+        if is_our_usb_netdev /sys/class/net/tether; then
+            echo "tether"
+            return 0
+        fi
+        if [ "$FOREIGN_TETHER_WARNED" != "1" ]; then
+            FOREIGN_TETHER_WARNED=1
+            log_info "WARN: foreign tether interface exists; keeping $_iface and skipping external-ap"
+        fi
+        echo "$_iface"
+        return 0
+    fi
+    # Rename while still down so CarPlay libCarPlayCoreUtils.so treats it as Wi-Fi
+    if ip link set "$_iface" name tether >/dev/null 2>&1 && [ -e /sys/class/net/tether ]; then
+        log_info "Renamed $_iface -> tether (for CarPlay Wi-Fi transportType)"
+        echo "tether"
+        return 0
+    fi
+    log_info "WARN: could not rename $_iface -> tether (may already be up); keeping $_iface"
+    echo "$_iface"
+    return 0
+}
+
 log_info() {
     echo "[usbwifi-hotspot] $*"
     log -t USBWifiHotspot "$*" 2>/dev/null
@@ -175,7 +254,7 @@ save_active_snapshot() {
     iptables -L -n -v > "$TMP_DIR/iptables_filter_active.txt" 2>/dev/null
     iptables -t nat -L -n -v > "$TMP_DIR/iptables_nat_active.txt" 2>/dev/null
     getprop | grep -iE "(dns|rmnet|net\.|ril|gsm|dhcp)" > "$TMP_DIR/net_props_active.txt" 2>/dev/null
-    logcat -d -v time 2>/dev/null | grep -iE "(hostapd|dnsmasq|wpa_supplicant|USBWifi|rtwlan|wlan|Softap|Tether|Netd|Dhcp|88x2bu|8851bu)" > "$TMP_DIR/logcat_active.txt" 2>/dev/null
+    logcat -d -v time 2>/dev/null | grep -iE "(hostapd|dnsmasq|wpa_supplicant|USBWifi|rtwlan|wlan|Softap|Tether|Netd|Dhcp|8821au|88x2bu|8851bu)" > "$TMP_DIR/logcat_active.txt" 2>/dev/null
 }
 
 # Copy a hostapd/wpa_supplicant config with passphrases masked (log bundles on USB get shared)
@@ -246,9 +325,9 @@ prepare_wifi_conf() {
 # Runtime country code (takes effect without reloading the module, e.g. right after an OTA update)
 apply_country_code() {
     local _iface="$1" _rproc
-    for _rproc in "/proc/net/rtl88x2bu/$_iface" "/proc/net/rtl8851bu/$_iface"; do
+    for _rproc in "/proc/net/rtl8821au/$_iface" "/proc/net/rtl88x2bu/$_iface" "/proc/net/rtl8851bu/$_iface"; do
         [ -d "$_rproc" ] || continue
-        [ -w "$_rproc/country_code" ] && echo KR > "$_rproc/country_code" 2>/dev/null
+        [ -w "$_rproc/country_code" ] && echo CA > "$_rproc/country_code" 2>/dev/null
         [ -r "$_rproc/country_code" ] && cat "$_rproc/country_code" > "$TMP_DIR/country_code.txt" 2>/dev/null
     done
 }
@@ -426,7 +505,7 @@ restore_system_dns() {
     _def_if="$(ip route show table main 2>/dev/null | while read -r _k _v _gw _d _dev _rest; do
         if [ "$_k" = "default" ] && [ "$_d" = "dev" ]; then
             case "$_dev" in
-                rtwlan*|wlan*) continue ;;
+                tether|rtwlan*|wlan*) continue ;;
                 *) echo "$_dev"; break ;;
             esac
         fi
@@ -584,12 +663,14 @@ stop_ap_daemons() {
     ip rule del pref 18000 2>/dev/null
     ip rule del pref 18010 2>/dev/null
     cleanup_ap_rules
+    remove_external_ap
 }
 
 on_stop() {
     log_info "Stopping USB Wi-Fi service"
     stop_ap_daemons
     stop_sta_daemons
+    remove_external_ap
     if [ -f "$TMP_DIR/daemon.lockdir/pid" ]; then
         read -r _lp < "$TMP_DIR/daemon.lockdir/pid" 2>/dev/null
         [ "$_lp" = "$$" ] && rm -rf "$TMP_DIR/daemon.lockdir" 2>/dev/null
@@ -612,6 +693,10 @@ detect_usb_dongle_family() {
                     ;;
                 0bda:b812|0bda:b82c|0bda:b81a|0bda:b820|0bda:b82b|2357:012d|2357:0138|2357:0115|0b05:184c|0b05:1841|0b05:19aa|7392:b822|7392:c822|2001:331c|2001:331e|0846:9055|13b1:0043|056e:4011|"${USB_VID}:${USB_PID}")
                     echo "88x2bu"
+                    return 0
+                    ;;
+                2357:011e|2357:011f|0bda:0811|0bda:a811|7392:a811)
+                    echo "8821au"
                     return 0
                     ;;
                 0bda:1a2b)
@@ -707,6 +792,10 @@ trigger_usb_modeswitch() {
 
 find_usb_wifi_iface() {
     local _net _ifname _netlink _devlink _drvlink _best_if="" _best_idx=-1 _idx
+    if [ -e /sys/class/net/tether ] && is_our_usb_netdev /sys/class/net/tether; then
+        echo "tether"
+        return 0
+    fi
     for _net in /sys/class/net/*; do
         [ -e "$_net" ] || continue
         _ifname="${_net##*/}"
@@ -728,7 +817,7 @@ find_usb_wifi_iface() {
         esac
     done
     if [ -n "$_best_if" ]; then
-        echo "$_best_if"
+        rename_to_tether_if_safe "$_best_if"
         return 0
     fi
     for _net in /sys/class/net/*; do
@@ -742,7 +831,7 @@ find_usb_wifi_iface() {
             _devlink="$(readlink "$_net/device" 2>/dev/null)"
             _drvlink="$(readlink "$_net/device/driver" 2>/dev/null)"
             case "$_netlink $_devlink $_drvlink" in
-                *usb*|*dwc_otg*|*ehci*|*ohci*|*88x2bu*|*8851bu*)
+                *usb*|*dwc_otg*|*ehci*|*ohci*|*8821au*|*88x2bu*|*8851bu*)
                     echo "$_ifname"
                     return 0
                     ;;
@@ -753,6 +842,7 @@ find_usb_wifi_iface() {
 }
 
 INSMOD_FAILED=0
+FOREIGN_TETHER_WARNED=0
 MODESWITCH_TRIES=0
 ACTIVE_IFACE=""
 ACTIVE_IP=""
@@ -799,7 +889,7 @@ load_single_ko() {
     # If the module rejects the parameter, the retry below loads it with default params.
     case "$_all_args" in
         *rtw_country_code=*) ;;
-        *) _all_args="$_all_args rtw_country_code=KR" ;;
+        *) _all_args="$_all_args rtw_country_code=CA" ;;
     esac
     log_info "Loading kernel module ${_target_ko##*/} ($_all_args) on $_plat"
     insmod "$_target_ko" $_all_args >>"$TMP_DIR/insmod.log" 2>&1
@@ -817,12 +907,16 @@ ensure_driver_loaded() {
         if grep -q "^8851bu " /proc/modules 2>/dev/null; then
             _ok=1
         fi
+    elif [ "$_fam" = "8821au" ]; then
+        if grep -q "^8821au " /proc/modules 2>/dev/null; then
+            _ok=1
+        fi
     elif [ "$_fam" = "88x2bu" ]; then
         if grep -q "^88x2bu " /proc/modules 2>/dev/null; then
             _ok=1
         fi
     else
-        if grep -q "^88x2bu " /proc/modules 2>/dev/null && { [ ! -f "$MOD_DIR/8851bu.ko" ] || grep -q "^8851bu " /proc/modules 2>/dev/null; }; then
+        if { [ ! -f "$MOD_DIR/8821au.ko" ] || grep -q "^8821au " /proc/modules 2>/dev/null; } && { [ ! -f "$MOD_DIR/88x2bu.ko" ] || grep -q "^88x2bu " /proc/modules 2>/dev/null; } && { [ ! -f "$MOD_DIR/8851bu.ko" ] || grep -q "^8851bu " /proc/modules 2>/dev/null; }; then
             _ok=1
         fi
     fi
@@ -836,6 +930,7 @@ ensure_driver_loaded() {
     if [ "$INSMOD_FAILED" -eq 1 ]; then
         return 1
     fi
+    load_single_ko 8821au
     load_single_ko 88x2bu
     load_single_ko 8851bu
     dmesg > "$TMP_DIR/dmesg_after_insmod.txt" 2>/dev/null
@@ -847,7 +942,7 @@ ensure_driver_loaded() {
             [ "$_fam" = "8851bu" ] && break
         done
     fi
-    if grep -qE "^(88x2bu|8851bu) " /proc/modules 2>/dev/null; then
+    if grep -qE "^(8821au|88x2bu|8851bu) " /proc/modules 2>/dev/null; then
         INSMOD_FAILED=0
         if is_usb_dongle_present; then
             for _w in 1 2 3 4 5; do
@@ -1164,6 +1259,7 @@ EOF
     fi
     sleep 1
 
+    write_external_ap "$_iface" "$AP_SSID" "$AP_PASS"
     log_info "SoftAP active on $_iface ($_ip/$AP_PREFIX, SSID=$AP_SSID, DNS=$_dns_list, bin=$_hap_bin)"
     save_active_snapshot
     sync_logs_to_usb
@@ -1211,7 +1307,7 @@ start_sta_on_iface() {
     cat > "$WIFI_WORK_DIR/wpa_supplicant.conf" <<EOF
 ctrl_interface=$WIFI_WORK_DIR/wpa_ctrl
 ap_scan=1
-country=KR
+country=CA
 EOF
     if [ ! -f "$TMP_DIR/sta_paused" ]; then
         if [ -n "$STA_SSID" ]; then
@@ -1297,14 +1393,14 @@ EOF
         sleep 4
     else
         if ! send_wpa_ctrl "$_iface" "SCAN" 1; then
-            for _rproc in "/proc/net/rtl88x2bu/$_iface" "/proc/net/rtl8851bu/$_iface"; do
+            for _rproc in "/proc/net/rtl8821au/$_iface" "/proc/net/rtl88x2bu/$_iface" "/proc/net/rtl8851bu/$_iface"; do
                 [ -w "$_rproc/survey_info" ] && echo 1 > "$_rproc/survey_info" 2>/dev/null
             done
         fi
         sleep 4
     fi
     send_wpa_ctrl "$_iface" "POLL" 0
-    for _rproc in "/proc/net/rtl88x2bu/$_iface" "/proc/net/rtl8851bu/$_iface"; do
+    for _rproc in "/proc/net/rtl8821au/$_iface" "/proc/net/rtl88x2bu/$_iface" "/proc/net/rtl8851bu/$_iface"; do
         [ -f "$_rproc/survey_info" ] && cat "$_rproc/survey_info" > "$TMP_DIR/sta_survey.txt" 2>/dev/null
         [ -f "$_rproc/ap_info" ] && cat "$_rproc/ap_info" > "$TMP_DIR/sta_ap_info.txt" 2>/dev/null
         [ -f "$_rproc/rx_signal" ] && cat "$_rproc/rx_signal" > "$TMP_DIR/sta_rx_signal.txt" 2>/dev/null
@@ -1328,7 +1424,7 @@ is_sta_healthy() {
     else
         return 1
     fi
-    for _rproc in "/proc/net/rtl88x2bu/$_iface" "/proc/net/rtl8851bu/$_iface"; do
+    for _rproc in "/proc/net/rtl8821au/$_iface" "/proc/net/rtl88x2bu/$_iface" "/proc/net/rtl8851bu/$_iface"; do
         [ -f "$_rproc/survey_info" ] && cat "$_rproc/survey_info" > "$TMP_DIR/sta_survey.txt" 2>/dev/null
         [ -f "$_rproc/ap_info" ] && cat "$_rproc/ap_info" > "$TMP_DIR/sta_ap_info.txt" 2>/dev/null
         [ -f "$_rproc/rx_signal" ] && cat "$_rproc/rx_signal" > "$TMP_DIR/sta_rx_signal.txt" 2>/dev/null
@@ -1516,7 +1612,7 @@ ensure_ui_daemon_running() {
     fi
 }
 
-log_info "Service started (pid=$$), monitoring USB Wi-Fi (88x2bu + 8851bu/8831bu)"
+log_info "Service started (pid=$$), monitoring USB Wi-Fi (8821au + 88x2bu + 8851bu/8831bu)"
 # Pre-load 88x2bu and 8851bu drivers immediately at boot (before Android Auto / system_server starts)
 # so usb_driver is registered and blocks usbfs AOA Request 51/52/53 on any hotplug
 ensure_driver_loaded
@@ -1555,14 +1651,14 @@ while true; do
         rm -f "$TMP_DIR/trigger_scan" 2>/dev/null
         if [ -n "$ACTIVE_IFACE" ] && [ "$WIFI_MODE" = "sta" ]; then
             if ! send_wpa_ctrl "$ACTIVE_IFACE" "SCAN" 1; then
-                for _rproc in "/proc/net/rtl88x2bu/$ACTIVE_IFACE" "/proc/net/rtl8851bu/$ACTIVE_IFACE"; do
+                for _rproc in "/proc/net/rtl8821au/$ACTIVE_IFACE" "/proc/net/rtl88x2bu/$ACTIVE_IFACE" "/proc/net/rtl8851bu/$ACTIVE_IFACE"; do
                     [ -w "$_rproc/survey_info" ] && echo 1 > "$_rproc/survey_info" 2>/dev/null
                 done
                 sta_link_up "$ACTIVE_IFACE" || kick_wpa_scan "$ACTIVE_IFACE" "scan requested from dashboard"
             fi
             sleep 4
             send_wpa_ctrl "$ACTIVE_IFACE" "POLL" 0
-            for _rproc in "/proc/net/rtl88x2bu/$ACTIVE_IFACE" "/proc/net/rtl8851bu/$ACTIVE_IFACE"; do
+            for _rproc in "/proc/net/rtl8821au/$ACTIVE_IFACE" "/proc/net/rtl88x2bu/$ACTIVE_IFACE" "/proc/net/rtl8851bu/$ACTIVE_IFACE"; do
                 [ -f "$_rproc/survey_info" ] && cat "$_rproc/survey_info" > "$TMP_DIR/sta_survey.txt" 2>/dev/null
             done
         fi
@@ -1616,6 +1712,7 @@ while true; do
         fi
     else
         INSMOD_FAILED=0
+        remove_external_ap
         if [ -n "$ACTIVE_IFACE" ]; then
             log_info "USB dongle unplugged -> stopping daemons"
             stop_ap_daemons
